@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Docker + GPU Agent — How It Works</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --line:#30363d;
+    --text:#e6edf3; --dim:#8b949e; --accent:#58a6ff; --green:#3fb950;
+    --orange:#d29922; --red:#f85149; --purple:#bc8cff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;height:100vh;overflow:hidden;display:flex;flex-direction:column}
+  header{padding:14px 24px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}
+  header h1{font-size:17px;font-weight:600}
+  header h1 span{color:var(--dim);font-weight:400}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 14px;font-size:13px;cursor:pointer;transition:all .15s}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  button.primary{background:#238636;border-color:#2ea043;color:#fff}
+  button.primary:hover{background:#2ea043;color:#fff}
+  button.stop{background:#da3633;border-color:#f85149;color:#fff}
+  button.stop:hover{background:#f85149;color:#fff}
+  main{flex:1;display:flex;min-height:0}
+
+  /* ---------- diagram column ---------- */
+  .stage{flex:1;position:relative;display:flex;align-items:center;justify-content:center;padding:18px;min-width:0}
+  svg{width:100%;height:100%;max-width:980px}
+  .zone{fill:var(--panel);stroke:var(--line);stroke-width:1.5;rx:12}
+  .zone-label{fill:var(--dim);font-size:11px;letter-spacing:.12em;text-transform:uppercase;font-weight:600}
+  .comp{cursor:pointer}
+  .comp rect,.comp path.box{fill:var(--panel2);stroke:var(--line);stroke-width:1.5;transition:all .2s}
+  .comp:hover rect{stroke:var(--accent)}
+  .comp.active rect{stroke:var(--accent);stroke-width:2.5;filter:drop-shadow(0 0 10px rgba(88,166,255,.35))}
+  .comp.gpu rect{stroke:#3fb95055}
+  .comp.gpu.active rect{stroke:var(--green);filter:drop-shadow(0 0 12px rgba(63,185,80,.4))}
+  .comp text{fill:var(--text);font-size:13px;font-weight:600;pointer-events:none}
+  .comp .sub{fill:var(--dim);font-size:10px;font-weight:400}
+  .pipe{stroke:var(--line);stroke-width:2;fill:none;stroke-dasharray:5 5}
+  .flow-dot{fill:var(--accent)}
+  .flow-dot.gpu{fill:var(--green)}
+
+  /* ---------- side panel ---------- */
+  aside{width:360px;background:var(--panel);border-left:1px solid var(--line);padding:18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+  .card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card h2{font-size:15px;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+  .tag{font-size:10px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--dim);letter-spacing:.06em;text-transform:uppercase}
+  .tag.host{color:var(--orange);border-color:var(--orange)}
+  .tag.container{color:var(--accent);border-color:var(--accent)}
+  .tag.gpu{color:var(--green);border-color:var(--green)}
+  #detail p{font-size:13px;color:#c9d1d9;line-height:1.5;margin-bottom:8px}
+  #detail ul{font-size:12px;color:var(--dim);padding-left:18px;line-height:1.7}
+  code{background:#0d1117;border:1px solid var(--line);border-radius:4px;padding:1px 5px;font-size:11px;color:#79c0ff;font-family:ui-monospace,Menlo,monospace}
+  pre{background:#0d1117;border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:11px;color:#a5d6ff;overflow-x:auto;line-height:1.5;font-family:ui-monospace,Menlo,monospace}
+
+  /* ---------- log ---------- */
+  #log{font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.7;height:150px;overflow-y:auto;background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .l-in{color:var(--accent)} .l-tool{color:var(--orange)} .l-gpu{color:var(--green)} .l-out{color:var(--purple)} .l-dim{color:var(--dim)}
+
+  /* stepper */
+  .steps{display:flex;gap:6px}
+  .step{flex:1;text-align:center;font-size:10px;color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:5px 2px;transition:all .3s;letter-spacing:.03em}
+  .step.on{color:#0d1117;background:var(--accent);border-color:var(--accent);font-weight:700}
+  .step.on.gpu{background:var(--green);border-color:var(--green)}
+
+  @media (max-width: 900px){
+    body{height:auto;overflow:auto}
+    main{flex-direction:column}
+    .stage{min-height:52vh;padding:10px}
+    svg{max-width:none}
+    aside{width:100%;border-left:none;border-top:1px solid var(--line);overflow:visible}
+    header{flex-wrap:wrap}
+    header h1{font-size:15px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>🐳 Docker + GPU Agent <span>— how the pieces fit</span></h1>
+  <div class="controls">
+    <button class="primary" id="runBtn">▶ Send a request</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+</header>
+
+<main>
+  <div class="stage">
+    <svg id="diagram" viewBox="0 0 900 640" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Docker GPU agent architecture diagram">
+
+      <!-- HOST ZONE -->
+      <rect class="zone" x="10" y="10" width="880" height="620" rx="12"/>
+      <text class="zone-label" x="30" y="36">HOST MACHINE — Linux + NVIDIA driver</text>
+
+      <!-- CONTAINER ZONE -->
+      <rect class="zone" x="30" y="300" width="520" height="300" rx="12" style="fill:#10161d"/>
+      <text class="zone-label" x="50" y="326">CONTAINER — agent app (isolated)</text>
+
+      <!-- ===== components (clickable) ===== -->
+
+      <!-- User -->
+      <g class="comp" data-key="user" tabindex="0">
+        <rect x="60" y="60" width="150" height="70" rx="10"/>
+        <text x="135" y="92" text-anchor="middle">You</text>
+        <text class="sub" x="135" y="112" text-anchor="middle">browser / curl / API</text>
+      </g>
+
+      <!-- Docker daemon -->
+      <g class="comp" data-key="daemon" tabindex="0">
+        <rect x="330" y="60" width="210" height="70" rx="10"/>
+        <text x="435" y="88" text-anchor="middle">Docker daemon</text>
+        <text class="sub" x="435" y="108" text-anchor="middle">images · containers · networking</text>
+      </g>
+
+      <!-- NVIDIA Container Toolkit -->
+      <g class="comp" data-key="toolkit" tabindex="0">
+        <rect x="620" y="60" width="230" height="70" rx="10"/>
+        <text x="735" y="84" text-anchor="middle">NVIDIA Container</text>
+        <text x="735" y="102" text-anchor="middle">Toolkit</text>
+        <text class="sub" x="735" y="121" text-anchor="middle">nvidia-ctk · injects GPU into container</text>
+      </g>
+
+      <!-- NVIDIA driver -->
+      <g class="comp" data-key="driver" tabindex="0">
+        <rect x="620" y="210" width="230" height="60" rx="10"/>
+        <text x="735" y="236" text-anchor="middle">NVIDIA Driver</text>
+        <text class="sub" x="735" y="255" text-anchor="middle">lives on the host, not in the image</text>
+      </g>
+
+      <!-- Agent app (inside container) -->
+      <g class="comp" data-key="agent" tabindex="0">
+        <rect x="60" y="350" width="200" height="80" rx="10"/>
+        <text x="160" y="380" text-anchor="middle">Agent App</text>
+        <text class="sub" x="160" y="399" text-anchor="middle">LLM loop · tools · memory</text>
+        <text class="sub" x="160" y="416" text-anchor="middle">port 8080 → host</text>
+      </g>
+
+      <!-- Model runtime inside container -->
+      <g class="comp" data-key="runtime" tabindex="0">
+        <rect x="300" y="350" width="210" height="80" rx="10"/>
+        <text x="405" y="378" text-anchor="middle">Model Runtime</text>
+        <text class="sub" x="405" y="397" text-anchor="middle">vLLM / llama.cpp / ComfyUI</text>
+        <text class="sub" x="405" y="414" text-anchor="middle">CUDA libs baked into image</text>
+      </g>
+
+      <!-- Workspace volume -->
+      <g class="comp" data-key="volume" tabindex="0">
+        <rect x="60" y="490" width="200" height="70" rx="10"/>
+        <text x="160" y="518" text-anchor="middle">Volume</text>
+        <text class="sub" x="160" y="537" text-anchor="middle">/data — state survives restarts</text>
+      </g>
+
+      <!-- Env / secrets -->
+      <g class="comp" data-key="secrets" tabindex="0">
+        <rect x="300" y="490" width="210" height="70" rx="10"/>
+        <text x="405" y="518" text-anchor="middle">Env / Secrets</text>
+        <text class="sub" x="405" y="537" text-anchor="middle">API keys via env, never in image</text>
+      </g>
+
+      <!-- GPU -->
+      <g class="comp gpu" data-key="gpu" tabindex="0">
+        <rect x="650" y="380" width="200" height="110" rx="10"/>
+        <text x="750" y="425" text-anchor="middle" style="font-size:15px">GPU</text>
+        <text class="sub" x="750" y="445" text-anchor="middle">passed through, not virtualized</text>
+        <text class="sub" x="750" y="462" text-anchor="middle">VRAM is the real ceiling</text>
+      </g>
+
+      <!-- ===== pipes ===== -->
+      <path id="p1" class="pipe" d="M210 95 H330"/>
+      <path id="p2" class="pipe" d="M540 95 H620"/>
+      <path id="p3" class="pipe" d="M735 130 V210"/>
+      <path id="p4" class="pipe" d="M435 130 C435 230 160 250 160 350"/>
+      <path id="p5" class="pipe" d="M260 390 H300"/>
+      <path id="p6" class="pipe" d="M510 390 C580 390 600 435 650 435"/>
+      <path id="p7" class="pipe" d="M735 270 C735 320 750 330 750 380"/>
+      <path id="p8" class="pipe" d="M160 430 V490"/>
+
+      <!-- flowing dots (animated by JS) -->
+      <circle class="flow-dot" id="d1" r="5" cx="-20" cy="-20"/>
+      <circle class="flow-dot" id="d2" r="5" cx="-20" cy="-20"/>
+      <circle class="flow-dot" id="d3" r="5" cx="-20" cy="-20"/>
+      <circle class="flow-dot gpu" id="d4" r="6" cx="-20" cy="-20"/>
+      <circle class="flow-dot" id="d5" r="5" cx="-20" cy="-20"/>
+      <circle class="flow-dot" id="d6" r="5" cx="-20" cy="-20"/>
+    </svg>
+  </div>
+
+  <aside>
+    <div class="steps" id="steps">
+      <div class="step" data-s="0">1 Request</div>
+      <div class="step" data-s="1">2 Route</div>
+      <div class="step" data-s="2">3 Agent</div>
+      <div class="step gpu" data-s="3">4 GPU</div>
+      <div class="step" data-s="4">5 Reply</div>
+    </div>
+
+    <div class="card" id="detail">
+      <h2><span id="dTitle">Click a component</span><span class="tag" id="dTag">info</span></h2>
+      <div id="dBody"><p>Every colored box is clickable. Press <b>Send a request</b> to watch one round-trip: browser → Docker → agent → GPU → back.</p></div>
+    </div>
+
+    <div class="card">
+      <h2>Live trace <span class="tag">log</span></h2>
+      <div id="log"><div class="l-dim">// idle — waiting for a request…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Minimal run command</h2>
+      <pre>docker run --gpus all \
+  -p 8080:8080 \
+  -v agent-data:/data \
+  -e OPENAI_API_KEY \
+  my-agent:latest</pre>
+    </div>
+  </aside>
+</main>
+
+<script>
+const INFO = {
+  user:   {t:'You', tag:'client', cls:'host',
+    body:'<p>Anything that speaks HTTP: browser, curl, another service.</p><ul><li>Hits the host port (e.g. <code>localhost:8080</code>)</li><li>Docker’s port mapping forwards it into the container</li></ul>'},
+  daemon: {t:'Docker daemon', tag:'host', cls:'host',
+    body:'<p>Builds the image, starts the container, wires networking and volumes.</p><ul><li><code>docker run --gpus all</code> is what unlocks GPU access</li><li>Container gets its own filesystem, process table, network namespace</li></ul>'},
+  toolkit:{t:'NVIDIA Container Toolkit', tag:'bridge', cls:'host',
+    body:'<p>The piece that makes <code>--gpus all</code> work. At container start it injects the host’s GPU driver libraries into the container.</p><ul><li>Install once on the host: <code>nvidia-ctk</code></li><li>Container sees <code>/dev/nvidia*</code> devices + driver libs</li><li>CUDA itself ships <i>inside</i> the image — the driver does not</li></ul>'},
+  driver: {t:'NVIDIA Driver', tag:'host', cls:'host',
+    body:'<p>The only GPU software on the host. Talks directly to the hardware.</p><ul><li>Host driver version must satisfy the image’s CUDA version</li><li>Never installed inside the container</li></ul>'},
+  agent:  {t:'Agent App', tag:'container', cls:'container',
+    body:'<p>Your code: the LLM loop, tool calls, memory, HTTP API.</p><ul><li>Stateless process — restart it freely</li><li>Persists state to the <code>/data</code> volume</li><li>Calls the model runtime in-process or over localhost</li></ul>'},
+  runtime:{t:'Model Runtime', tag:'container', cls:'container',
+    body:'<p>vLLM / llama.cpp / ComfyUI — whatever serves the model.</p><ul><li>CUDA userspace libs baked into the image</li><li>Loads weights into VRAM on first request</li><li>One GPU = one heavy model at a time</li></ul>'},
+  volume: {t:'Volume', tag:'storage', cls:'container',
+    body:'<p>Named volume mounted at <code>/data</code>.</p><ul><li>Conversations, caches, model weights live here</li><li>Survives <code>docker rm</code> — the image can be rebuilt freely</li></ul>'},
+  secrets:{t:'Env / Secrets', tag:'config', cls:'container',
+    body:'<p>API keys and config passed as environment variables.</p><ul><li>Never baked into the image layers</li><li><code>docker run -e KEY=…</code> or <code>--env-file .env</code></li></ul>'},
+  gpu:    {t:'GPU', tag:'hardware', cls:'gpu',
+    body:'<p>Passed through, not virtualized. The container uses the real card.</p><ul><li><b>VRAM is the ceiling</b> — a 13B model needs ~8–10 GB</li><li>Multiple containers can share one GPU but will fight over VRAM</li><li>For multi-tenant isolation you’d need MIG (data-center cards)</li></ul>'}
+};
+
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const logEl = $('#log');
+function log(html, cls='l-dim'){
+  const d = document.createElement('div');
+  d.className = cls; d.innerHTML = html;
+  logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight;
+}
+function setDetail(key){
+  const i = INFO[key]; if(!i) return;
+  $('#dTitle').textContent = i.t;
+  const tag = $('#dTag'); tag.textContent = i.tag; tag.className = 'tag ' + i.cls;
+  $('#dBody').innerHTML = i.body;
+  $$('.comp').forEach(c => c.classList.toggle('active', c.dataset.key === key));
+}
+$$('.comp').forEach(c => {
+  c.addEventListener('click', () => setDetail(c.dataset.key));
+  c.addEventListener('keydown', e => { if(e.key==='Enter'||e.key===' '){e.preventDefault();setDetail(c.dataset.key);} });
+});
+
+/* ---- animated request flow ---- */
+const pathOf = id => document.getElementById(id);
+function pointAlong(path, t){
+  const len = path.getTotalLength();
+  return path.getPointAtLength(len * t);
+}
+function animateDot(dotId, pathId, dur, done){
+  const dot = document.getElementById(dotId), path = pathOf(pathId);
+  const t0 = performance.now();
+  function frame(now){
+    const t = Math.min((now - t0) / dur, 1);
+    const p = pointAlong(path, t);
+    dot.setAttribute('cx', p.x); dot.setAttribute('cy', p.y);
+    if (t < 1) requestAnimationFrame(frame);
+    else { dot.setAttribute('cx', -20); dot.setAttribute('cy', -20); done && done(); }
+  }
+  requestAnimationFrame(frame);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function setStep(n){
+  $$('.step').forEach(s => s.classList.toggle('on', +s.dataset.s <= n));
+}
+let running = false;
+async function runFlow(){
+  if (running) return; running = true;
+  const btn = $('#runBtn'); btn.disabled = true; btn.textContent = 'Running…';
+  logEl.innerHTML = '';
+  setStep(-1);
+
+  setStep(0); setDetail('user');
+  log('→ POST /chat  {"prompt":"summarize this PDF…"}', 'l-in');
+  await new Promise(r => animateDot('d1','p1',700,r));
+
+  setStep(1); setDetail('daemon');
+  log('docker: forwarded :8080 → container:8080', 'l-dim');
+  await sleep(350);
+
+  setStep(2); setDetail('agent');
+  log('agent: received request, building prompt…', 'l-in');
+  await sleep(400);
+  log('agent: tool call → read_file("/data/report.pdf")', 'l-tool');
+  await sleep(350);
+  log('agent: forwarding to model runtime…', 'l-dim');
+  await new Promise(r => animateDot('d2','p5',500,r));
+
+  setStep(3); setDetail('gpu');
+  log('runtime: loading weights → VRAM (already resident)', 'l-gpu');
+  await new Promise(r => animateDot('d3','p6',650,r));
+  log('gpu: 2,048 tokens generated @ ~95 tok/s', 'l-gpu');
+  await sleep(400);
+  await new Promise(r => animateDot('d4','p6',500,r));
+
+  setStep(4); setDetail('agent');
+  log('agent: stream complete, 214 tokens', 'l-out');
+  await sleep(300);
+  setDetail('user');
+  log('← 200 OK  {"reply":"The report shows…"}', 'l-out');
+  log('done in 1.9s', 'l-dim');
+
+  btn.disabled = false; btn.textContent = '▶ Send a request'; running = false;
+}
+$('#runBtn').addEventListener('click', runFlow);
+$('#resetBtn').addEventListener('click', () => {
+  logEl.innerHTML = '<div class="l-dim">// idle — waiting for a request…</div>';
+  $$('.step').forEach(s => s.classList.remove('on'));
+  $$('.comp').forEach(c => c.classList.remove('active'));
+  $('#dTitle').textContent = 'Click a component';
+  $('#dTag').textContent = 'info'; $('#dTag').className = 'tag';
+  $('#dBody').innerHTML = '<p>Every colored box is clickable. Press <b>Send a request</b> to watch one round-trip.</p>';
+});
+</script>
+</body>
+</html>
